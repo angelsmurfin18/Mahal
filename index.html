@@ -210,6 +210,9 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 /* Free key from https://api.watchmode.com (2,500 credits/month, no card) */
 const WATCHMODE_API_KEY = "9CRssyRfbC4UJn6i1Zt3FogWFhIP4Tpziczhgaol";
 const WATCHMODE_REGION = "US"; // preferred country for where-to-watch results (falls back to all)
+
+/* Free key from https://pixeldrain.com/user/api_keys (register free first) */
+const PIXELDRAIN_API_KEY = "YOUR_PIXELDRAIN_KEY";
 /* =========================================================== */
 
 const SAMPLE_VIDEO = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
@@ -233,7 +236,7 @@ const joinedAt = Date.now();
 
 let channel = null, roomCode = "", myName = "", mySeat = "a";
 let hls = null, currentUrl = "";
-let roomFolder = null; // { token, folderId } — this room's Gofile library
+let roomFiles = []; // [{id,name,size}] — videos uploaded in this room
 let ytPlayer = null, ytLastT = -1, ytLastBeat = 0, ytApiPromise = null;
 let applying = false, applyTimer = null;
 
@@ -350,7 +353,7 @@ async function enterRoom(code) {
   $("lobby").hidden = true;
   $("room").hidden = false;
   $("code-pill").textContent = code;
-  roomFolder = null;
+  roomFiles = [];
   initLibrary();
   addSystem("Room " + code + ". Send your partner the invite link.");
 }
@@ -609,78 +612,58 @@ $("search-form").addEventListener("submit", async (e) => {
   }
 });
 
-/* ---------- room video library (Gofile) ---------- */
-const GOFILE_API = "https://api.gofile.io";
-const GOFILE_UPLOAD = "https://upload.gofile.io/uploadfile";
+/* ---------- room video library (Pixeldrain) ---------- */
+const PIXELDRAIN_API = "https://pixeldrain.com/api";
+const pixeldrainFile = (id) => PIXELDRAIN_API + "/file/" + id;
 const ROOM_TTL_MS = 48 * 3600 * 1000; // rooms idle longer than this are treated as dead
 
-function gofileHeaders(token) {
-  return { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+function pdHeaders() {
+  return { Authorization: "Bearer " + PIXELDRAIN_API_KEY };
 }
-async function saveRoomFolder() {
-  if (!roomFolder || !sb) return;
+async function saveRoomFiles() {
+  if (!sb) return;
   await sb.from("room_library").upsert({
-    code: roomCode, gofile_token: roomFolder.token, folder_id: roomFolder.folderId,
-    updated_at: new Date().toISOString(),
+    code: roomCode, files: roomFiles, updated_at: new Date().toISOString(),
   });
 }
-async function renderLibrary() {
+function renderLibrary() {
   const box = $("library"); box.textContent = "";
-  if (!roomFolder) return;
-  try {
-    const r = await fetch(GOFILE_API + "/contents/" + roomFolder.folderId + "?cache=false",
-      { headers: gofileHeaders(roomFolder.token) });
-    const j = await r.json();
-    if (j.status !== "ok") return;
-    const items = [...(j.data.contents || []), ...(j.data.children || [])];
-    const files = items.filter((f) => f.type === "file" && f.link).slice(0, 20);
-    if (!files.length) return;
-    const label = document.createElement("div");
-    label.className = "result-note"; label.textContent = "Videos uploaded in this room";
-    box.append(label);
-    files.forEach((f) => {
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "result";
-      const t = document.createElement("span"); t.textContent = f.name;
-      const m = document.createElement("span"); m.className = "meta";
-      m.textContent = f.size ? (f.size / 1048576).toFixed(0) + " MB" : "";
-      b.append(t, m);
-      b.addEventListener("click", () => shareSource(f.link));
-      box.append(b);
-    });
-  } catch (err) { console.warn(err); }
+  if (!roomFiles.length) return;
+  const label = document.createElement("div");
+  label.className = "result-note"; label.textContent = "Videos uploaded in this room";
+  box.append(label);
+  roomFiles.slice(0, 20).forEach((f) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "result";
+    const t = document.createElement("span"); t.textContent = f.name;
+    const m = document.createElement("span"); m.className = "meta";
+    m.textContent = f.size ? (f.size / 1048576).toFixed(0) + " MB" : "";
+    b.append(t, m);
+    b.addEventListener("click", () => shareSource(pixeldrainFile(f.id)));
+    box.append(b);
+  });
 }
-async function cleanupRoomFolder(folder) {
-  // Best-effort: delete every file in the room's Gofile folder, then the DB row.
-  try {
-    const r = await fetch(GOFILE_API + "/contents/" + folder.folderId + "?cache=false",
-      { headers: gofileHeaders(folder.token) });
-    const j = await r.json();
-    if (j.status === "ok") {
-      const items = [...(j.data.contents || []), ...(j.data.children || [])];
-      for (const f of items) {
-        if (f.type !== "file") continue;
-        await fetch(GOFILE_API + "/contents/" + f.id,
-          { method: "DELETE", headers: gofileHeaders(folder.token) });
-      }
-    }
-  } catch (err) { console.warn(err); }
+async function cleanupRoom() {
+  // Best-effort: delete every uploaded file, then the DB row.
+  for (const f of roomFiles) {
+    try {
+      await fetch(pixeldrainFile(f.id), { method: "DELETE", headers: pdHeaders() });
+    } catch (e) { /* ignore */ }
+  }
+  roomFiles = [];
   if (sb) { try { await sb.from("room_library").delete().eq("code", roomCode); } catch (e) { /* ignore */ } }
 }
 async function initLibrary() {
-  if (!sb) return;
+  if (!sb) { renderLibrary(); return; }
   try {
     const { data } = await sb.from("room_library").select("*").eq("code", roomCode).maybeSingle();
-    if (!data) { renderLibrary(); return; }
+    if (!data) { roomFiles = []; renderLibrary(); return; }
+    roomFiles = data.files || [];
     const age = Date.now() - new Date(data.updated_at).getTime();
-    if (age > ROOM_TTL_MS) {
-      await cleanupRoomFolder({ token: data.gofile_token, folderId: data.folder_id });
-      roomFolder = null; renderLibrary(); return;
-    }
-    roomFolder = { token: data.gofile_token, folderId: data.folder_id };
+    if (age > ROOM_TTL_MS) { await cleanupRoom(); renderLibrary(); return; }
     sb.from("room_library").update({ updated_at: new Date().toISOString() }).eq("code", roomCode)
       .then(() => {}, () => {});
-    await renderLibrary();
+    renderLibrary();
   } catch (err) { console.warn(err); }
 }
 $("upload-btn").addEventListener("click", () => $("file-input").click());
@@ -690,13 +673,17 @@ $("file-input").addEventListener("change", () => {
   if (file) uploadVideo(file);
 });
 function uploadVideo(file) {
+  if (PIXELDRAIN_API_KEY.startsWith("YOUR_")) {
+    toast("Add your free Pixeldrain API key at the top of index.html first.");
+    return;
+  }
   const btn = $("upload-btn");
-  const fd = new FormData();
-  fd.append("file", file);
-  if (roomFolder) { fd.append("folderId", roomFolder.folderId); fd.append("token", roomFolder.token); }
+  const safe = (file.name.replace(/[^\w.\-]+/g, "_") || "video").slice(0, 150);
+  const storedName = "MAHAL-" + roomCode + "-" + Date.now() + "-" + safe;
   btn.disabled = true;
   const xhr = new XMLHttpRequest();
-  xhr.open("POST", GOFILE_UPLOAD);
+  xhr.open("PUT", PIXELDRAIN_API + "/file/" + encodeURIComponent(storedName));
+  xhr.setRequestHeader("Authorization", "Bearer " + PIXELDRAIN_API_KEY);
   xhr.upload.onprogress = (ev) => {
     if (ev.lengthComputable) btn.textContent = "Uploading… " + Math.round(ev.loaded / ev.total * 100) + "%";
   };
@@ -704,29 +691,26 @@ function uploadVideo(file) {
     btn.disabled = false; btn.textContent = "Upload a video";
     try {
       const j = JSON.parse(xhr.responseText);
-      if (j.status !== "ok") throw new Error(j.status || "upload failed");
-      const d = j.data;
-      if (d.guestToken && d.parentFolder) {
-        roomFolder = { token: d.guestToken, folderId: d.parentFolder };
-        await saveRoomFolder();
-      }
-      if (d.link) shareSource(d.link);
-      await renderLibrary();
+      if (!j.success) throw new Error(j.value || "upload failed");
+      roomFiles.push({ id: j.id, name: file.name, size: j.size || file.size });
+      await saveRoomFiles();
+      shareSource(pixeldrainFile(j.id));
+      renderLibrary();
       toast("Uploaded " + file.name);
     } catch (err) {
       console.warn(err);
-      toast("Upload failed. Try again.");
+      toast("Upload failed. " + (j && j.message || "Try again."));
     }
   };
   xhr.onerror = () => {
     btn.disabled = false; btn.textContent = "Upload a video";
     toast("Upload failed. Check your connection.");
   };
-  xhr.send(fd);
+  xhr.send(file);
 }
 // When the last person leaves a room, delete its uploaded videos.
 window.addEventListener("pagehide", () => {
-  if (channel && roomFolder && participants().length <= 1) cleanupRoomFolder(roomFolder);
+  if (channel && roomFiles.length && participants().length <= 1) cleanupRoom();
 });
 
 /* ---------- lobby buttons ---------- */
