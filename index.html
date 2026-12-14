@@ -185,7 +185,7 @@
       </form>
       <div class="source">
         <button class="btn" id="upload-btn" type="button">Upload a video</button>
-        <input id="file-input" type="file" accept="video/*" hidden>
+        <input id="file-input" type="file" accept="video/*,.mkv,.avi,.wmv,.flv,.mpg,.mpeg,.ts,.m2ts,.3gp,.ogv,.divx" hidden>
       </div>
     </div>
   </section>
@@ -646,9 +646,76 @@ $("file-input").addEventListener("change", () => {
   $("file-input").value = "";
   if (file) uploadVideo(file);
 });
-function uploadVideo(file) {
+
+/* ---------- in-browser format conversion (ffmpeg.wasm) ---------- */
+// Browsers only play mp4/webm/mov natively; mkv/avi/etc. are remuxed to mp4 before upload.
+const NATIVE_VIDEO = /\.(mp4|m4v|mov|webm|ogv)$/i;
+const MAX_TRANSCODE = 1.5 * 1024 * 1024 * 1024; // ffmpeg.wasm works in memory — keep it sane
+const FFMPEG_CORE = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
+let ffmpegCtxPromise = null, ffmpegProgressCb = null;
+
+async function getFFmpeg() {
+  if (!ffmpegCtxPromise) {
+    ffmpegCtxPromise = (async () => {
+      const [{ FFmpeg }, { fetchFile, toBlobURL }] = await Promise.all([
+        import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js"),
+        import("https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js"),
+      ]);
+      const ffmpeg = new FFmpeg();
+      ffmpeg.on("progress", ({ progress }) => {
+        if (ffmpegProgressCb && typeof progress === "number" && progress >= 0 && progress <= 1)
+          ffmpegProgressCb(Math.round(progress * 100));
+      });
+      await ffmpeg.load({
+        coreURL: await toBlobURL(FFMPEG_CORE + "/ffmpeg-core.js", "text/javascript"),
+        wasmURL: await toBlobURL(FFMPEG_CORE + "/ffmpeg-core.wasm", "application/wasm"),
+      });
+      return { ffmpeg, fetchFile };
+    })();
+  }
+  return ffmpegCtxPromise;
+}
+async function convertToMp4(file, onStatus) {
+  const { ffmpeg, fetchFile } = await getFFmpeg();
+  const ext = (file.name.match(/\.[^.]+$/) || [".bin"])[0];
+  const input = "input" + ext, output = "output.mp4";
+  try {
+    onStatus("Writing file to converter…");
+    await ffmpeg.writeFile(input, await fetchFile(file));
+    onStatus("Converting " + file.name + " to mp4…");
+    ffmpegProgressCb = (pct) => onStatus("Converting… " + pct + "%");
+    try {
+      const code = await ffmpeg.exec(["-i", input, "-c", "copy", "-movflags", "+faststart", output]);
+      if (code !== 0) throw new Error("ffmpeg exit " + code);
+    } finally {
+      ffmpegProgressCb = null;
+    }
+    const data = await ffmpeg.readFile(output);
+    const base = file.name.replace(/\.[^.]+$/, "") || "video";
+    return new File([data], base + ".mp4", { type: "video/mp4" });
+  } finally {
+    try { await ffmpeg.deleteFile(input); await ffmpeg.deleteFile(output); } catch (e) { /* ignore */ }
+  }
+}
+async function uploadVideo(file) {
   const btn = $("upload-btn");
-  const safe = (file.name.replace(/[^\w.\-]+/g, "_") || "video").slice(0, 150);
+  let outFile = file;
+  if (!NATIVE_VIDEO.test(file.name)) {
+    if (file.size > MAX_TRANSCODE) {
+      toast(file.name + " needs conversion but is too large for the in-browser converter. Convert it to .mp4 first (e.g. with HandBrake).");
+      return;
+    }
+    btn.disabled = true;
+    try {
+      outFile = await convertToMp4(file, (msg) => { btn.textContent = msg; });
+    } catch (err) {
+      console.warn(err);
+      btn.disabled = false; btn.textContent = "Upload a video";
+      toast("Could not convert " + file.name + " — its codecs may not be browser-compatible. Try an .mp4 instead.");
+      return;
+    }
+  }
+  const safe = (outFile.name.replace(/[^\w.\-]+/g, "_") || "video").slice(0, 150);
   const name = Date.now() + "-" + safe;
   btn.disabled = true;
   const xhr = new XMLHttpRequest();
@@ -666,7 +733,7 @@ function uploadVideo(file) {
       if (xhr.status !== 200 && xhr.status !== 201) throw new Error(j.message || ("HTTP " + xhr.status));
       await loadLibrary();
       shareSource(binFileUrl(stored));
-      toast("Uploaded " + file.name);
+      toast("Uploaded " + outFile.name);
     } catch (err) {
       console.warn(err);
       toast("Upload failed. " + (err.message || "Try again."));
@@ -676,7 +743,7 @@ function uploadVideo(file) {
     btn.disabled = false; btn.textContent = "Upload a video";
     toast("Upload failed. Check your connection.");
   };
-  xhr.send(file);
+  xhr.send(outFile);
 }
 
 /* ---------- lobby buttons ---------- */
