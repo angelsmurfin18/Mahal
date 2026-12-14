@@ -79,6 +79,8 @@
   .stage { display: grid; grid-template-rows: 1fr auto; gap: 12px; min-height: 0; }
   .screen { background: #000; border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; min-height: 0; position: relative; }
   video { width: 100%; height: 100%; max-height: 100%; background: #000; }
+  #yt-player { width: 100%; aspect-ratio: 16 / 9; }
+  #yt-player iframe { width: 100%; height: 100%; }
   .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--muted); pointer-events: none; }
   .source { display: flex; gap: 10px; flex-wrap: wrap; }
   .source input { flex: 1 1 260px; }
@@ -166,6 +168,7 @@
   <section class="stage">
     <div class="screen">
       <video id="video" controls playsinline></video>
+      <div id="yt-player" hidden></div>
       <div class="empty" id="empty"><p>No video yet.<br>Search below, paste a link, or try the sample.</p></div>
     </div>
     <div class="source" style="flex-direction: column; align-items: stretch;">
@@ -176,7 +179,7 @@
       <div class="results" id="results"></div>
       <div class="results" id="library"></div>
       <form class="source" id="source-form">
-        <input id="src" type="url" placeholder="Or paste a video link (.mp4 or .m3u8)" aria-label="Video link">
+        <input id="src" type="url" placeholder="Paste a video link (.mp4, .m3u8 or YouTube)" aria-label="Video link">
         <button class="btn primary" type="submit">Load for both</button>
         <button class="btn" id="sample" type="button">Try the sample</button>
       </form>
@@ -231,6 +234,7 @@ const joinedAt = Date.now();
 let channel = null, roomCode = "", myName = "", mySeat = "a";
 let hls = null, currentUrl = "";
 let roomFolder = null; // { token, folderId } — this room's Gofile library
+let ytPlayer = null, ytLastT = -1, ytLastBeat = 0, ytApiPromise = null;
 let applying = false, applyTimer = null;
 
 const video = $("video");
@@ -260,9 +264,55 @@ function safePlay() {
 }
 
 /* ---------- video source ---------- */
+function youtubeId(url) {
+  const m = url.match(/(?:[a-z0-9-]+\.)*youtube\.com\/(?:watch\?[^#]*v=|shorts\/|embed\/|live\/)|youtu\.be\/([\w-]{11})/);
+  return m ? m[1] : null;
+}
+function loadYTApi() {
+  if (!ytApiPromise) {
+    ytApiPromise = new Promise((resolve) => {
+      if (window.YT && YT.Player) return resolve();
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => { if (prev) prev(); resolve(); };
+      const s = document.createElement("script");
+      s.src = "https://www.youtube.com/iframe_api";
+      document.head.append(s);
+    });
+  }
+  return ytApiPromise;
+}
+function ytSeek(t) { try { if (ytPlayer && ytPlayer.seekTo) ytPlayer.seekTo(t, true); } catch (e) { /* player not ready */ } }
+function ytPlay() { try { if (ytPlayer && ytPlayer.playVideo) ytPlayer.playVideo(); } catch (e) { /* not ready */ } }
+function ytPause() { try { if (ytPlayer && ytPlayer.pauseVideo) ytPlayer.pauseVideo(); } catch (e) { /* not ready */ } }
+function loadYouTube(videoId, then) {
+  video.pause(); video.removeAttribute("src"); video.load();
+  if (hls) { hls.destroy(); hls = null; }
+  $("yt-player").hidden = false;
+  const start = () => {
+    ytPlayer = new YT.Player("yt-player", {
+      videoId, width: "100%", height: "100%",
+      playerVars: { playsinline: 1, rel: 0, modestbranding: 1 },
+      events: {
+        onReady: () => then && then(),
+        onStateChange: (e) => {
+          if (!ytPlayer || !ytPlayer.getCurrentTime) return;
+          const t = ytPlayer.getCurrentTime();
+          if (e.data === YT.PlayerState.PLAYING && !applying) send({ type: "play", t });
+          if ((e.data === YT.PlayerState.PAUSED || e.data === YT.PlayerState.ENDED) && !applying)
+            send({ type: "pause", t: e.data === YT.PlayerState.ENDED ? ytPlayer.getDuration() : t });
+        },
+      },
+    });
+  };
+  if (window.YT && YT.Player) start(); else loadYTApi().then(start);
+}
 function loadSource(url, then) {
   currentUrl = url;
   $("empty").hidden = true;
+  const ytId = youtubeId(url);
+  if (ytId) { loadYouTube(ytId, then); return; }
+  if (ytPlayer) { ytPlayer.destroy(); ytPlayer = null; }
+  $("yt-player").hidden = true;
   if (hls) { hls.destroy(); hls = null; }
   const isHls = /\.m3u8(\?|$)/i.test(url);
   if (isHls && window.Hls && Hls.isSupported()) {
@@ -343,13 +393,20 @@ function handleMessage(m) {
   if (!m || m.from === myId) return;
   switch (m.type) {
     case "hello": // a new person arrived: tell them what we are watching
-      if (currentUrl) send({ type: "state", url: currentUrl, t: video.currentTime, playing: !video.paused });
+      if (currentUrl) {
+        const ytActive = ytPlayer && ytPlayer.getPlayerState;
+        send({
+          type: "state", url: currentUrl,
+          t: ytActive ? ytPlayer.getCurrentTime() : video.currentTime,
+          playing: ytActive ? ytPlayer.getPlayerState() === 1 : !video.paused,
+        });
+      }
       break;
     case "state":
       if (m.url && m.url !== currentUrl) {
         applyRemote(() => loadSource(m.url, () => applyRemote(() => {
-          video.currentTime = m.t || 0;
-          if (m.playing) safePlay();
+          if (ytPlayer) { ytSeek(m.t || 0); if (m.playing) ytPlay(); }
+          else { video.currentTime = m.t || 0; if (m.playing) safePlay(); }
         })));
       }
       break;
@@ -358,13 +415,23 @@ function handleMessage(m) {
       addSystem((m.name || "Your partner") + " loaded a new video.");
       break;
     case "play":
-      applyRemote(() => { if (Math.abs(video.currentTime - m.t) > 0.7) video.currentTime = m.t; safePlay(); });
+      applyRemote(() => {
+        if (ytPlayer) { ytSeek(m.t); ytPlay(); }
+        else { if (Math.abs(video.currentTime - m.t) > 0.7) video.currentTime = m.t; safePlay(); }
+      });
       break;
     case "pause":
-      applyRemote(() => { video.pause(); video.currentTime = m.t; });
+      applyRemote(() => {
+        if (ytPlayer) { ytSeek(m.t); ytPause(); }
+        else { video.pause(); video.currentTime = m.t; }
+      });
       break;
     case "seek":
-      applyRemote(() => { video.currentTime = m.t; });
+      applyRemote(() => { if (ytPlayer) ytSeek(m.t); else video.currentTime = m.t; });
+      break;
+    case "ytbeat":
+      if (ytPlayer && ytPlayer.getPlayerState && ytPlayer.getPlayerState() === YT.PlayerState.PLAYING &&
+          Math.abs(ytPlayer.getCurrentTime() - m.t) > 3) ytSeek(m.t);
       break;
     case "chat":
       addMessage(m.name, m.text, m.seat);
@@ -376,6 +443,16 @@ function handleMessage(m) {
 video.addEventListener("play", () => { if (!applying) send({ type: "play", t: video.currentTime }); });
 video.addEventListener("pause", () => { if (!applying) send({ type: "pause", t: video.currentTime }); });
 video.addEventListener("seeked", () => { if (!applying) send({ type: "seek", t: video.currentTime }); });
+
+// YouTube's API has no seek event — poll to detect user seeks and send drift heartbeats.
+setInterval(() => {
+  if (!ytPlayer || !ytPlayer.getPlayerState || ytPlayer.getPlayerState() !== 1) { ytLastT = -1; return; }
+  const t = ytPlayer.getCurrentTime();
+  if (ytLastT >= 0 && Math.abs(t - ytLastT) > 2.5 && !applying) send({ type: "seek", t });
+  ytLastT = t;
+  const now = Date.now();
+  if (now - ytLastBeat > 5000) { ytLastBeat = now; send({ type: "ytbeat", t }); }
+}, 1000);
 
 /* ---------- chat ---------- */
 function addMessage(name, text, seat) {
